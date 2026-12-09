@@ -42,7 +42,6 @@ from jinja2.runtime import Undefined, missing
 
 # don't bind to `resources` because this package has a submodule named resources that will bind to `resources` when imported
 import inmanta.resources
-from inmanta import util
 from inmanta.agent.handler import LoggerABC
 from inmanta.ast import NotFoundException, OptionalValueException, RuntimeException
 from inmanta.config import Config
@@ -52,6 +51,7 @@ from inmanta.export import dependency_manager, unknown_parameters
 from inmanta.module import Project
 from inmanta.plugins import Context, PluginException, deprecated, plugin
 from inmanta.protocol import endpoints
+from inmanta_plugins.std import json_encoding
 
 supports_proxy_context: bool
 try:
@@ -1414,7 +1414,7 @@ def json_dumps(obj: "any") -> "string":
 
     :param obj: The inmanta object that should be serialized as json.
     """
-    return json.dumps(obj, default=util.internal_json_encoder)
+    return json.dumps(obj, default=json_encoding.to_jsonable)
 
 
 @plugin
