@@ -6,6 +6,7 @@
 - Added the `std::validate` plugin, like `std::assert` but raising a `PluginException`, for a cleaner error message in the compile report.
 - `std::create_environment_reference` logs the resolved name of the variable, not the reference, when the name is a
   reference.
+- Added `inmanta_plugins.std.json_encoding.to_json` and `to_jsonable`, the json encoding of the installed inmanta-core, for modules that support several core versions. `std::json_dumps` uses it, with the same output.
 
 ## v8.7.5 - 2026-10-09
 
