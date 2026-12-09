@@ -16,7 +16,7 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
-from inmanta.export import DynamicProxy
+from inmanta.execute.proxy import DynamicProxy
 
 
 def test_mutable_string(project):
