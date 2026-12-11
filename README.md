@@ -21,8 +21,8 @@ orchestrator and the handlers understand:
 
 - `std::Resource`: `send_event` and `receive_events`, which control whether a deploy notifies the resources that
   depend on it, and `report_only`, to report a difference as non-compliant without changing anything.
-- `std::PurgeableResource`: `purged`, set it to `true` to remove what the resource manages, and `purge_on_delete`, to
-  remove it when it is no longer in the model.
+- `std::PurgeableResource`: `purged`, set it to `true` to remove what the resource manages. Its `purge_on_delete`
+  attribute has no effect.
 - `std::ManagedResource`: `managed`, set it to `false` to leave what the resource manages untouched.
 
 ```inmanta
@@ -64,8 +64,8 @@ class IpReservation(resources.PurgeableResource, resources.ManagedResource):
     fields = ("address", "user", "since")
 ```
 
-To remove the reservation, set `purged=true` on the same resource. With `purge_on_delete=true`, it is removed as soon
-as it is no longer in the model.
+To remove the reservation, set `purged=true` on the same resource and keep it in the model until it is deployed. A
+resource that you drop from the model is not removed.
 
 ## Types
 
