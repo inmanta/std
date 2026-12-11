@@ -1,6 +1,6 @@
 # Changelog
 
-## v9.0.0 - ?
+## v9.0.0 - 2026-12-11
 
 - Removed the std::server_token plugin
 - Describe the module and its category for the module overview in the documentation.
