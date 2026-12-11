@@ -182,10 +182,8 @@ entity PurgeableResource extends Resource:
         longer managed.
 
         :attr purged: Set whether this resource should exist or not.
-        :attr purge_on_delete: Purge the resource when it is deleted from the configuration model.
-                               When this attribute is true, the server will include a resource with
-                               purged=true when this resource is no longer included in the
-                               configuration model.
+        :attr purge_on_delete: Has no effect: the orchestrator no longer purges a resource that is removed from
+                               the configuration model. Keep the resource with purged=true instead.
     """
     bool purged=false
     bool purge_on_delete=false
