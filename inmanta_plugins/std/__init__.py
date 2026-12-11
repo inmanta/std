@@ -1032,42 +1032,6 @@ def server_ssl() -> "bool":
 
 
 @plugin
-def server_token(context: Context, client_types: "string[]" = ["agent"]) -> "string":
-    token = Config.get("compiler_rest_transport", "token", None)
-    if not token:
-        return ""
-
-    # Request a new token for this agent
-    token = ""
-    try:
-        client = context.get_client()
-
-        env = Config.get("config", "environment", None)
-        if env is None:
-            raise Exception(
-                "The environment of this model should be configured in config>environment"
-            )
-
-        def call():
-            return client.create_token(
-                tid=env, client_types=list(client_types), idempotent=True
-            )
-
-        result = context.run_sync(call)
-
-        if result.code == 200:
-            token = result.result["token"]
-        else:
-            logging.getLogger(__name__).warning("Unable to get a new token")
-            raise Exception("Unable to get a valid token")
-    except ConnectionRefusedError:
-        logging.getLogger(__name__).exception("Unable to get a new token")
-        raise Exception("Unable to get a valid token")
-
-    return token
-
-
-@plugin
 def server_port() -> "int":
     return Config.get("compiler_rest_transport", "port", 8888)
 

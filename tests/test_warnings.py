@@ -32,7 +32,6 @@ def log_does_not_contain(caplog, loggerpart, level, msg):
 @pytest.mark.parametrize(
     "plugin_call,config_option",
     [
-        ("std::server_token()", "compiler_rest_transport.token"),
         ("std::server_ca()", "compiler_rest_transport.ssl-ca-cert-file"),
     ],
 )
