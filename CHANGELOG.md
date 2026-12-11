@@ -1,7 +1,8 @@
 # Changelog
 
-## v8.8.0 - ?
+## v9.0.0 - ?
 
+- Removed the std::server_token plugin
 - Describe the module and its category for the module overview in the documentation.
 - Rewrite the README as a user guide to the base entities, types, plugins and references.
 - Added the `std::validate` plugin, like `std::assert` but raising a `PluginException`, for a cleaner error message in the compile report.
