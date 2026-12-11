@@ -1,5 +1,8 @@
 # Changelog
 
+## v9.0.1 - ?
+
+
 ## v9.0.0 - 2026-12-11
 
 - Removed the std::server_token plugin
