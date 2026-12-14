@@ -1,8 +1,9 @@
 # Changelog
 
-## v9.0.1 - ?
+## v9.0.1 - 2026-12-14
 
 - Ship the `py.typed` marker, so mypy type checks the modules that import `inmanta_plugins.std`.
+- Document that `purge_on_delete` of `std::PurgeableResource` has no effect.
 
 
 ## v9.0.0 - 2026-12-11
@@ -10,7 +11,6 @@
 - Removed the std::server_token plugin
 - Describe the module and its category for the module overview in the documentation.
 - Rewrite the README as a user guide to the base entities, types, plugins and references.
-- Document that `purge_on_delete` of `std::PurgeableResource` has no effect.
 - Added the `std::validate` plugin, like `std::assert` but raising a `PluginException`, for a cleaner error message in the compile report.
 - `std::create_environment_reference` logs the resolved name of the variable, not the reference, when the name is a
   reference.
