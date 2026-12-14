@@ -2,6 +2,8 @@
 
 ## v9.0.1 - ?
 
+- Ship the `py.typed` marker, so mypy type checks the modules that import `inmanta_plugins.std`.
+
 
 ## v9.0.0 - 2026-12-11
 
