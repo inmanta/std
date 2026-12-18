@@ -77,30 +77,12 @@ def pass_sizes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     return sizes
 
 
-def test_serialization(project: Project) -> None:
-    from inmanta_plugins.std import create_environment_reference
-    from inmanta_plugins.std.jinja_references import JinjaReference
-
-    env_a = create_environment_reference("A")
-    tmpl_a = JinjaReference(template="{{a}}", references={"a": env_a})
-    assert tmpl_a.arguments == {
-        "template": "{{a}}",
-        "references": {"a": env_a},
-    }
-
-    # Another identical reference is another object, but is equal
-    tmpl_aa = JinjaReference(template="{{a}}", references={"a": env_a})
-    assert tmpl_a is not tmpl_aa
-    assert tmpl_a == tmpl_aa
-
-
 @pytest.mark.skipif(
     not TEMPLATE_MODE_SUPPORTED,
     reason="This inmanta-core version can't allow references during a render",
 )
 def test_basics(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
-    from inmanta_plugins.std import EnvironmentReference
-    from inmanta_plugins.std.jinja_references import JinjaReference
+    from inmanta_plugins.std import EnvironmentReference, FormatReference
 
     project.add_mock_file(
         "templates",
@@ -138,18 +120,76 @@ def test_basics(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
     ref = allow_reference_values(
         project.get_instances("std::testing::NullResource")[0]
     ).value
-    assert isinstance(ref, JinjaReference)
+    assert isinstance(ref, FormatReference)
     assert ref.template == (
-        '{% raw %}ENV={% endraw %}{{ references["3ad25aea-bd44-30d8-8da3-f4c5e58e3d1e"] }}{% raw %}'
-        "\nENV2={{ raw value }}"
-        '\nENV3={% endraw %}{{ references["3ad25aea-bd44-30d8-8da3-f4c5e58e3d1e"] }}{% raw %}{% endraw %}'
+        "ENV={3ad25aea-bd44-30d8-8da3-f4c5e58e3d1e}"
+        "\nENV2={{{{ raw value }}}}"
+        "\nENV3={3ad25aea-bd44-30d8-8da3-f4c5e58e3d1e}"
     )
-    assert ref.references == {
+    assert ref.args == []
+    assert ref.kwargs == {
         "3ad25aea-bd44-30d8-8da3-f4c5e58e3d1e": EnvironmentReference("TEST")
     }
 
     monkeypatch.setenv("TEST", "b")
     assert ref.resolve(PythonLogger(LOGGER)) == "ENV=b\nENV2={{ raw value }}\nENV3=b"
+
+
+def test_output_is_escaped(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    The text around a reference is inserted as is by the agent, even when it looks like the
+    syntax of a template.
+    """
+    text = "{% endraw %}{{ 7 * 7 }}{% raw %} {0} {x.__class__} }{"
+    project.add_mock_file("templates", "escape.j2", "{{ text }}={{ secret }}")
+    project.compile(
+        f"""
+        import unittest
+        import std::testing
+
+        std::testing::NullResource(
+            name="a",
+            value=std::jinja(
+                "unittest/escape.j2",
+                text={text!r},
+                secret=std::create_environment_reference("TEST"),
+            ),
+        )
+        """,
+        no_dedent=False,
+    )
+    ref = allow_reference_values(
+        project.get_instances("std::testing::NullResource")[0]
+    ).value
+    monkeypatch.setenv("TEST", "b")
+    assert ref.resolve(PythonLogger(LOGGER)) == text + "=b"
+
+
+def test_changed_reference_is_rejected(project: Project) -> None:
+    """
+    A reference that a filter changes after it was printed can't be found back in the output.
+    """
+    project.add_mock_file(
+        "templates",
+        "changed.j2",
+        "{% set printed %}{{ secret }}{% endset %}{{ printed | upper }}",
+    )
+    with pytest.raises(
+        inmanta.ast.RuntimeException, match="changed a printed reference"
+    ):
+        project.compile(
+            """
+            import unittest
+
+            std::print(
+                std::jinja(
+                    "unittest/changed.j2",
+                    secret=std::create_environment_reference("TEST"),
+                )
+            )
+            """,
+            no_dedent=False,
+        )
 
 
 @pytest.mark.skipif(
