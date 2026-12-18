@@ -3,6 +3,8 @@
 ## v9.1.0 - ?
 
 - Add `std::create_format_reference`, to format a string whose arguments may be references.
+- Add `std::create_float_reference` and `std::create_bool_reference`, to convert the value of a reference to a float or a bool.
+- Raise the minimum supported inmanta-core to 15.2.
 
 ## v9.0.2 - 2026-12-17
 
