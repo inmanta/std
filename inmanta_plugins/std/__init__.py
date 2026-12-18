@@ -42,7 +42,12 @@ from jinja2.runtime import Undefined, missing
 # don't bind to `resources` because this package has a submodule named resources that will bind to `resources` when imported
 import inmanta.resources
 from inmanta.agent.handler import LoggerABC
-from inmanta.ast import NotFoundException, OptionalValueException, RuntimeException
+from inmanta.ast import (
+    NotFoundException,
+    OptionalValueException,
+    RuntimeException,
+    UnsetException,
+)
 from inmanta.config import Config
 from inmanta.execute import proxy
 from inmanta.execute.proxy import ProxyContext
@@ -126,8 +131,9 @@ class JinjaDynamicProxy[P: proxy.DynamicProxy](proxy.DynamicProxy):
         )
 
         # core's DynamicProxy takes care of references on-proxy. But we have to guard top-level references here because
-        # they are never rejected at runtime on the plugin boundary (core's normal operating mode).
-        if isinstance(value, Reference):
+        # they are never rejected at runtime on the plugin boundary (core's normal operating mode).  They are allowed
+        # while std::jinja renders a template.
+        if isinstance(value, Reference) and not context.should_allow_references():
             raise PluginException(
                 f"Encountered reference in Jinja template for variable {context.path} (= `{value!r}`)"
             )
@@ -183,6 +189,11 @@ class JinjaDynamicProxy[P: proxy.DynamicProxy](proxy.DynamicProxy):
                     instance,
                     name,
                 )
+            except UnsetException as e:
+                # std::jinja collects all the unset values a template reads in one render
+                from inmanta_plugins.std import jinja_references
+
+                return jinja_references.collect_or_raise(e)
             return self.wrap(attr)
         else:
             # A native python object. Not supported by core's DynamicProxy
@@ -274,14 +285,10 @@ class EmptyResolver:
         raise NotFoundException(None, key)
 
 
-def _get_template_engine(ctx: Context) -> Environment:
+def _get_template_loader() -> PrefixLoader:
     """
-    Initialize the template engine environment
+    Get the loader of the templates of the project and its modules, by `<module>/<path>`
     """
-    global engine_cache
-    if engine_cache is not None:
-        return engine_cache
-
     loader_map = {}
     loader_map[""] = FileSystemLoader(
         os.path.join(Project.get().project_path, "templates")
@@ -290,9 +297,19 @@ def _get_template_engine(ctx: Context) -> Environment:
         template_dir = os.path.join(module._path, "templates")
         if os.path.isdir(template_dir):
             loader_map[name] = FileSystemLoader(template_dir)
+    return PrefixLoader(loader_map)
+
+
+def _get_template_engine(ctx: Context) -> Environment:
+    """
+    Initialize the template engine environment
+    """
+    global engine_cache
+    if engine_cache is not None:
+        return engine_cache
 
     # init the environment
-    env = Environment(loader=PrefixLoader(loader_map), undefined=jinja2.StrictUndefined)
+    env = Environment(loader=_get_template_loader(), undefined=jinja2.StrictUndefined)
     env.context_class = ResolverContext
 
     # register all plugins as filters
@@ -369,6 +386,39 @@ def template(ctx: Context, path: "string", **kwargs: "any") -> "string":
         return template.render(variables)
     except UndefinedError as e:
         raise NotFoundException(ctx.owner, None, e.message)
+
+
+@plugin
+def jinja(
+    ctx: Context, path: str, **kwargs: object | Reference
+) -> str | Reference[str]:
+    """
+    Render the template in path, with the keyword arguments as variables.  Unlike
+    std::template, the output of the template may contain references: the plugin then
+    returns a reference, which inserts their values when the agent resolves it.
+
+    A reference in a variable is inserted when the template prints it.  Pass it through the
+    `register_reference` filter to insert it where its value is printed in another way,
+    e.g. `{{ password | register_reference }}`, or `register_reference(resolve=True)` to
+    insert its value directly when it can be resolved during the compile.
+
+    References are only allowed with inmanta-core 21.1 or later: with an older version, a
+    template rejects references as std::template does.
+
+    :param path: The path to the template, as for std::template: `<module>/<path in its templates folder>`.
+    :param **kwargs: The variables accessible to the template.
+    """
+    from inmanta_plugins.std import jinja_references
+
+    template_path = _extend_path(ctx, path)
+    template = jinja_references.JINJA_TEMPLATE_CACHE.get(template_path)
+    if template is None:
+        template = jinja_references.get_jinja_env(ctx).get_template(template_path)
+        jinja_references.JINJA_TEMPLATE_CACHE[template_path] = template
+
+    return jinja_references.render(
+        ctx, template, kwargs, file=template.filename or template_path
+    )
 
 
 @dependency_manager
