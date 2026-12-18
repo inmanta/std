@@ -23,10 +23,13 @@ References are only allowed in a template with inmanta-core 21.1 or later (`Prox
 With an older inmanta-core, a template rejects references as std::template does.
 """
 
+import base64
 import contextlib
 import contextvars
+import functools
 import logging
 import typing
+import uuid
 from collections.abc import Iterator, Mapping
 
 import jinja2
@@ -36,8 +39,9 @@ from inmanta.agent.handler import LoggerABC, PythonLogger
 from inmanta.execute import proxy
 from inmanta.execute.runtime import ResultVariable
 from inmanta.plugins import CheckedArgs, Context, Plugin
-from inmanta.references import Reference, RefValue, reference
-from inmanta_plugins.std import JinjaDynamicProxy
+from inmanta.protocol.endpoints import SyncClient
+from inmanta.references import ArgumentTypes, Reference, RefValue, reference
+from inmanta_plugins.std import JinjaDynamicProxy, upload
 
 LOGGER = logging.getLogger(__name__)
 
@@ -87,6 +91,121 @@ def inmanta_reset_state() -> None:
     global JINJA_ENV
     JINJA_ENV = None
     JINJA_TEMPLATE_CACHE.clear()
+
+
+@reference("std::TextReference")
+class TextReference(Reference[str]):
+    """
+    Reference towards a (potentially long) text, which is shared with the agent
+    via the file api instead of being embedded in the body of the resources that
+    use it.
+
+    The text is snapshotted and registered for upload when the reference is
+    serialized, and only its hash ends up in the serialized reference.
+    """
+
+    def __init__(
+        self,
+        text: str | Reference[str] | None = None,
+        hash: str | Reference[str] | None = None,
+    ) -> None:
+        super().__init__()
+        self._text = text
+        self.hash = hash
+
+    @property
+    def text(self) -> str | Reference[str] | None:
+        # This text can be set in the compiler but should never be set in the
+        # exported resource.  To ensure this while preserving equality check
+        # in the compiler, we create this hidden attribute, which we use in
+        # the compiler and ignore in the deserialized resource.
+        return self._text
+
+    def resolve(self, logger: LoggerABC) -> str:
+        if self.hash is not None:
+            hash = self.resolve_other(self.hash, logger)
+
+            # Resolve from the snapshot collected during this compile, if the
+            # text hasn't been uploaded to the server yet
+            snapshot = upload.get_snapshot(hash)
+            if snapshot is not None:
+                return snapshot.decode()
+
+            # Resolve from the file api
+            return get_file(hash).decode()
+
+        if self.text is not None:
+            return self.resolve_other(self.text, logger)
+
+        raise ValueError(
+            "Invalid reference, either the text or the hash should be provided"
+        )
+
+    def serialize_arguments(self) -> tuple[uuid.UUID, list[ArgumentTypes]]:
+        """
+        Override parent implementation, to register the text for upload to the
+        server and return a hash-based reference instead.
+        """
+        if self.hash is None:
+            # Snapshot the text and register it for upload, then save its hash
+            # into this reference attributes
+            if self.text is None:
+                raise ValueError("The text must be provided when the hash is not set")
+
+            text = self.resolve_other(self.text, PythonLogger(LOGGER))
+
+            # The text will be uploaded to the server when the resources are
+            # exported, next time this reference is resolved, it should do it
+            # using the hash
+            self.hash = upload.collect_snapshot(text.encode())
+
+        # Now that the text is registered for upload, delegate serialization
+        # to the parent class
+        return super().serialize_arguments()
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return False
+        assert isinstance(other, TextReference)  # mypy
+
+        # References are the same if the text is equal or the hash is equal,
+        # only one needs to be True (both might not be set, depending on how
+        # the reference is created).
+        if self.hash is not None and other.hash is not None:
+            return self.hash == other.hash
+
+        if self.text is not None and other.text is not None:
+            return self.text == other.text
+
+        return False
+
+
+@functools.lru_cache
+def get_file(hash: str) -> bytes:
+    """
+    Get the file with the given hash from the api.  The result of the
+    function is cached so that multiple calls with the same hash don't
+    need to reach the server.
+
+    :param hash: The hash of the file we want to retrieve
+    """
+    response = SyncClient("agent").get_file(hash)
+    if response.code != 200 or not response.result:
+        raise RuntimeError(
+            f"Failed to get file from server ({response.code}): {response.result}"
+        )
+
+    return base64.b64decode(response.result["content"])
+
+
+def create_text_reference(text: str | Reference[str]) -> Reference[str]:
+    """
+    Create a reference towards a text, see the std::create_text_reference plugin.
+    """
+    if isinstance(text, Reference):
+        return text
+
+    return TextReference(text, None)
 
 
 @reference("std::JinjaReference")
@@ -389,6 +508,8 @@ def render(
         return rendered
 
     return JinjaReference(
-        template="{% raw %}" + rendered + "{% endraw %}",
+        # The rendered template can be arbitrarily long, keep it out of the
+        # body of the resources using this reference.
+        template=create_text_reference("{% raw %}" + rendered + "{% endraw %}"),
         references=context,
     )

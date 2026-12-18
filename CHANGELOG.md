@@ -2,7 +2,7 @@
 
 ## v9.1.0 - ?
 
-- Add the `std::jinja` plugin, which renders a template whose output may contain references (requires inmanta-core 21.1).
+- Add the `std::jinja` plugin, which renders a template whose output may contain references (requires inmanta-core 21.1), and `std::create_text_reference`, to keep a long text out of the resource bodies.
 - Add `std::create_float_reference` and `std::create_bool_reference`, to convert the value of a reference to a float or a bool.
 - Raise the minimum supported inmanta-core to 15.2.
 

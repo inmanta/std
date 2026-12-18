@@ -432,6 +432,9 @@ def jinja(
     e.g. `{{ password | register_reference }}`, or `register_reference(resolve=True)` to
     insert its value directly when it can be resolved during the compile.
 
+    The rendered template is shared with the agent via the file api, so a long template
+    doesn't make the resources that use it big.
+
     References are only allowed with inmanta-core 21.1 or later: with an older version, a
     template rejects references as std::template does.
 
@@ -449,6 +452,27 @@ def jinja(
     return jinja_references.render(
         ctx, template, kwargs, file=template.filename or template_path
     )
+
+
+@plugin
+def create_text_reference(text: str | Reference[str]) -> Reference[str]:
+    """
+    Create a reference towards a text, preferably a long one, so that the text is
+    not part of the body of the resources consuming it.  The text is instead shared
+    with the agent via the file api: it is registered for upload when the reference
+    is serialized, uploaded to the server when the resources are exported, and
+    pulled from the file api when the reference is resolved on the agent side.
+
+    A value that is already a reference is returned as is: its content is only
+    resolved on the agent side, so it is not part of the resource body either, and
+    wrapping it would force it to be resolved during the export.
+
+    :param text: The textual content that should be accessed when the reference is
+        resolved.
+    """
+    from inmanta_plugins.std import jinja_references
+
+    return jinja_references.create_text_reference(text)
 
 
 @dependency_manager
