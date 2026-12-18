@@ -1469,54 +1469,6 @@ try:
     def create_int_reference(value: object | Reference) -> Reference[int]:
         return IntReference(value)
 
-    @reference("std::FloatReference")
-    class FloatReference(Reference[float]):
-        """A reference that converts a reference value to a float"""
-
-        def __init__(self, value: object | Reference) -> None:
-            """
-            :param value: The reference or value to convert.
-            """
-            super().__init__()
-            self.value = value
-
-        def resolve(self, logger: LoggerABC) -> float:
-            """Resolve the reference"""
-            logger.debug("Converting reference value to float")
-            return float(self.resolve_other(self.value, logger))
-
-    @plugin
-    def create_float_reference(value: object | Reference) -> Reference[float]:
-        return FloatReference(value)
-
-    @reference("std::BoolReference")
-    class BoolReference(Reference[bool]):
-        """
-        A reference that converts a reference value to a bool: a bool, or the string "true" or
-        "false", in any case.
-        """
-
-        def __init__(self, value: object | Reference) -> None:
-            """
-            :param value: The reference or value to convert.
-            """
-            super().__init__()
-            self.value = value
-
-        def resolve(self, logger: LoggerABC) -> bool:
-            """Resolve the reference"""
-            logger.debug("Converting reference value to bool")
-            value = self.resolve_other(self.value, logger)
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, str) and value.lower() in ("true", "false"):
-                return value.lower() == "true"
-            raise ValueError(f"The value `{value}` can not be converted to a bool")
-
-    @plugin
-    def create_bool_reference(value: object | Reference) -> Reference[bool]:
-        return BoolReference(value)
-
     @reference("std::Environment")
     class EnvironmentReference(Reference[str]):
         """A reference to fetch environment variables"""
