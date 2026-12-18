@@ -28,13 +28,6 @@ from pytest_inmanta.plugin import Project
 from inmanta import ast, const
 from inmanta.agent.handler import PythonLogger
 
-try:
-    from inmanta.references import Reference, reference  # noqa: F401
-except ImportError:
-    pytestmark = pytest.skip(
-        "Reference are not yet supported by this core version", allow_module_level=True
-    )
-
 
 # modified from inmanta-core/tests/test_references.py
 @contextlib.contextmanager
