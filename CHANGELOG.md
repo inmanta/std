@@ -1,7 +1,8 @@
 # Changelog
 
-## v9.0.3 - ?
+## v9.1.0 - ?
 
+- Add `std::create_format_reference`, to format a string whose arguments may be references.
 
 ## v9.0.2 - 2026-12-17
 
