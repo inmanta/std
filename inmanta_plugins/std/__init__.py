@@ -413,8 +413,8 @@ def jinja(
 ) -> str | Reference[str]:
     """
     Render the template in path, with the keyword arguments as variables.  Unlike
-    std::template, the output of the template may contain references: they are inserted
-    when the agent resolves the reference this plugin returns then.
+    std::template, the output of the template may contain references: the plugin then
+    returns a reference, which inserts their values when the agent resolves it.
 
     A reference in a variable is inserted when the template prints it.  Pass it through the
     `register_reference` filter to insert it where its value is printed in another way,
