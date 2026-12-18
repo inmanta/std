@@ -2,6 +2,8 @@
 
 ## v9.0.3 - ?
 
+- Add the `std::jinja` plugin, which renders a template whose output may contain references, and `std::create_text_reference`, to keep a long text out of the resource bodies.
+- Raise the minimum supported inmanta-core to 15.2.
 
 ## v9.0.2 - 2026-12-17
 
