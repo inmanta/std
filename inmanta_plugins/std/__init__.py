@@ -1577,6 +1577,50 @@ try:
         """
         return EnvironmentReference(name=name)
 
+    @reference("std::FormatReference")
+    class FormatReference(Reference[str]):
+        """A reference that formats a string with str.format, once its arguments are resolved"""
+
+        def __init__(
+            self,
+            template: str | Reference[str],
+            args: Sequence[object | Reference],
+            kwargs: Mapping[str, object | Reference],
+        ) -> None:
+            """
+            :param template: The template, in the syntax of str.format.
+            :param args: The positional arguments of the template.
+            :param kwargs: The keyword arguments of the template.
+            """
+            super().__init__()
+            self.template = template
+            self.args = args
+            self.kwargs = kwargs
+
+        def resolve(self, logger: LoggerABC) -> str:
+            """Resolve the reference"""
+            return self.resolve_other(self.template, logger).format(
+                *(self.resolve_other(arg, logger) for arg in self.args),
+                **{k: self.resolve_other(v, logger) for k, v in self.kwargs.items()},
+            )
+
+    @plugin
+    def create_format_reference(
+        template: str | Reference[str],
+        *args: object | Reference,
+        **kwargs: object | Reference,
+    ) -> Reference[str]:
+        """
+        Create a reference that formats a string, as std::format does, but with arguments that
+        may be references: it is formatted when the reference is resolved.
+
+        :param template: The template, in the syntax of str.format. Write `{{` and `}}` for a
+            literal brace, in a raw string (`r"{{"`), as the model would interpolate them.
+        :param args: The positional arguments of the template.
+        :param kwargs: The keyword arguments of the template.
+        """
+        return FormatReference(template, list(args), dict(kwargs))
+
     @reference("std::FactReference")
     class FactReference(Reference[str]):
         """

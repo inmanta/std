@@ -16,8 +16,8 @@ limitations under the License.
 Contact: code@inmanta.com
 
 Render jinja templates whose output contains references.  A reference that ends up in the output
-is not resolved during the compile: the render returns a JinjaReference instead, which finishes
-the render on the agent, once the references it holds are resolved.
+is not resolved during the compile: the render returns a std::FormatReference instead, which
+inserts the values of the references on the agent.
 
 References are only allowed in a template with inmanta-core 21.1 or later (`ProxyMode.TEMPLATE`).
 With an older inmanta-core, a template rejects references as std::template does.
@@ -28,6 +28,7 @@ import contextlib
 import contextvars
 import functools
 import logging
+import re
 import typing
 import uuid
 from collections.abc import Iterator, Mapping
@@ -38,10 +39,10 @@ import inmanta.ast
 from inmanta.agent.handler import LoggerABC, PythonLogger
 from inmanta.execute import proxy
 from inmanta.execute.runtime import ResultVariable
-from inmanta.plugins import CheckedArgs, Context, Plugin
+from inmanta.plugins import CheckedArgs, Context, Plugin, PluginException
 from inmanta.protocol.endpoints import SyncClient
 from inmanta.references import ArgumentTypes, Reference, RefValue, reference
-from inmanta_plugins.std import JinjaDynamicProxy, upload
+from inmanta_plugins.std import FormatReference, JinjaDynamicProxy, upload
 
 LOGGER = logging.getLogger(__name__)
 
@@ -52,6 +53,8 @@ JINJA_DEFERRED_CONTEXT: contextvars.ContextVar[dict[str, Reference]] = (
     contextvars.ContextVar("JINJA_DEFERRED_CONTEXT")
 )
 JINJA_FILE: contextvars.ContextVar[str] = contextvars.ContextVar("JINJA_FILE")
+# Random for each render, so that neither the template nor the values it prints can contain it
+JINJA_MARKER: contextvars.ContextVar[str] = contextvars.ContextVar("JINJA_MARKER")
 JINJA_ENV: jinja2.Environment | None = None
 # Compiled templates of JINJA_ENV, by template path
 JINJA_TEMPLATE_CACHE: dict[str, jinja2.Template] = {}
@@ -208,33 +211,6 @@ def create_text_reference(text: str | Reference[str]) -> Reference[str]:
     return TextReference(text, None)
 
 
-@reference("std::JinjaReference")
-class JinjaReference(Reference[str]):
-    """
-    Reference to resolve a basic jinja template on the handler side.  The template
-    may only expect simple strings, which should all be provided in the context
-    dict.  These strings may be references themselves.
-    """
-
-    def __init__(
-        self,
-        template: str | Reference[str],
-        references: Mapping[str, str | Reference],
-    ):
-        super().__init__()
-        self.template = template
-        self.references = references
-
-    def resolve(self, logger: LoggerABC) -> str:
-        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-        tmpl = env.from_string(self.resolve_other(self.template, logger))
-        return tmpl.render(
-            references={
-                k: self.resolve_other(v, logger) for k, v in self.references.items()
-            },
-        )
-
-
 @contextlib.contextmanager
 def jinja_deferred_context(file: str) -> Iterator[dict[str, Reference]]:
     """
@@ -243,12 +219,14 @@ def jinja_deferred_context(file: str) -> Iterator[dict[str, Reference]]:
     context: dict[str, Reference] = {}
     context_token = JINJA_DEFERRED_CONTEXT.set(context)
     file_token = JINJA_FILE.set(file)
+    marker_token = JINJA_MARKER.set(uuid.uuid4().hex)
     try:
         yield context
     finally:
         # Always restore the context vars, even when the template rendering
         # raises (e.g. when the compiler reschedules the plugin call because
         # of an unset value), so that they don't leak into later renders.
+        JINJA_MARKER.reset(marker_token)
         JINJA_FILE.reset(file_token)
         JINJA_DEFERRED_CONTEXT.reset(context_token)
 
@@ -299,10 +277,8 @@ def register_reference[T: RefValue](
     ref_id, _ = value.serialize_arguments()
     context[str(ref_id)] = value
 
-    # The rendered template is wrapped in a raw block, to make sure everything
-    # that is rendered doesn't conflict with jinja.  We need to temporarily
-    # escape the raw mode to insert our reference then enter it again.
-    return f'{{% endraw %}}{{{{ references["{str(ref_id)}"] }}}}{{% raw %}}'
+    # Replaced by a field of the format string once the render is done, see `render`
+    return f"\x00{JINJA_MARKER.get()}:{ref_id}\x00"
 
 
 def collect_or_raise(exc: inmanta.ast.UnsetException) -> object:
@@ -447,10 +423,10 @@ def render(
     variables: Mapping[str, object],
     *,
     file: str,
-) -> str | JinjaReference:
+) -> str | FormatReference:
     """
     Render a template of the environment returned by `get_jinja_env`.  If a reference
-    ends up in the output, return a reference that finishes the render on the agent,
+    ends up in the output, return a reference that inserts its value on the agent,
     where the reference can be resolved.
 
     :param template: The template to render.
@@ -477,6 +453,7 @@ def render(
         with in_proxy_mode("TEMPLATE"):
             with jinja_deferred_context(file) as context:
                 rendered = template.render(wrapped_variables)
+                marker = JINJA_MARKER.get()
     except (inmanta.ast.UnsetException, inmanta.ast.MultiUnsetException):
         # Raised by a nested template/plugin: propagate unchanged.
         raise
@@ -507,9 +484,27 @@ def render(
         # No reference to resolve later on
         return rendered
 
-    return JinjaReference(
+    # [text, reference id, text, reference id, ..., text]
+    parts = re.split(f"\x00{marker}:([0-9a-f-]+)\x00", rendered)
+    # A marker left in the text was changed, e.g. by the upper filter
+    if any(marker in part.lower() for part in parts[::2]):
+        raise PluginException(
+            f"Template {file} changed a printed reference before it reached the output,"
+            " e.g. by passing the output of a macro or a set block to a filter"
+        )
+    return FormatReference(
         # The rendered template can be arbitrarily long, keep it out of the
         # body of the resources using this reference.
-        template=create_text_reference("{% raw %}" + rendered + "{% endraw %}"),
-        references=context,
+        template=create_text_reference(
+            "".join(
+                (
+                    part.replace("{", "{{").replace("}", "}}")
+                    if i % 2 == 0
+                    else "{" + part + "}"
+                )
+                for i, part in enumerate(parts)
+            )
+        ),
+        args=[],
+        kwargs=context,
     )
