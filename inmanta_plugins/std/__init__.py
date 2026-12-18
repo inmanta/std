@@ -17,7 +17,6 @@ Contact: code@inmanta.com
 """
 
 import base64
-import builtins
 import hashlib
 import importlib
 import ipaddress
@@ -51,44 +50,21 @@ from inmanta.ast import (
 )
 from inmanta.config import Config
 from inmanta.execute import proxy
+from inmanta.execute.proxy import ProxyContext
 from inmanta.execute.util import NoneValue, Unknown
 from inmanta.export import dependency_manager, unknown_parameters
 from inmanta.module import Project
-from inmanta.plugins import Context, PluginException, deprecated, plugin
+from inmanta.plugins import (
+    Context,
+    ModelType,
+    PluginException,
+    allow_reference_values,
+    deprecated,
+    plugin,
+)
 from inmanta.protocol import endpoints
+from inmanta.references import Reference, reference
 from inmanta_plugins.std import json_encoding
-
-supports_proxy_context: bool
-try:
-    from inmanta.execute.proxy import ProxyContext
-    from inmanta.plugins import allow_reference_values
-
-    supports_proxy_context = True
-except ImportError:
-    supports_proxy_context = False
-
-    # older inmanta-core versions (<16) don't support this yet => mock it to return None
-    def ProxyContext(**kwargs: object) -> None:  # type: ignore
-        return None
-
-    def allow_reference_values[T](instance: T) -> T:
-        return instance
-
-
-class MockReference:
-    """
-    Reference backwards compatibility object for use in plugin type annotations. When annotated, acts as an alias for
-    `object`.
-    """
-
-    def __class_getitem__(self, key: str) -> builtins.type[object]:
-        return object
-
-
-try:
-    from inmanta.references import Reference
-except ImportError:
-    Reference = MockReference  # type: ignore
 
 
 @plugin
@@ -148,18 +124,12 @@ class JinjaDynamicProxy[P: proxy.DynamicProxy](proxy.DynamicProxy):
         :param context: The proxy context. Allowed to be None for backwards compatibility, in which case error reporting will
             be less accurate.
         """
-        if not supports_proxy_context:
-            # backwards compatibility with older inmanta-core (<16)
-            return cls.wrap(super().return_value(value))
-
         context = (
             context
             if context is not None
             else proxy.ProxyContext(path=object.__repr__(value), validated=False)
         )
 
-        # context was introduced after references
-        assert Reference is not MockReference  # type: ignore
         # core's DynamicProxy takes care of references on-proxy. But we have to guard top-level references here because
         # they are never rejected at runtime on the plugin boundary (core's normal operating mode).  They are allowed
         # while std::jinja renders a template.
@@ -1444,204 +1414,257 @@ def format(__string: "string", *args: "any", **kwargs: "any") -> "string":
     return __string.format(*args, **kwargs)
 
 
-try:
-    from inmanta.plugins import ModelType
-    from inmanta.references import Reference, reference
+@reference("std::IntReference")
+class IntReference(Reference[int]):
+    """A reference that converts a reference value to an int"""
 
-    @reference("std::IntReference")
-    class IntReference(Reference[int]):
-        """A reference that converts a reference value to an int"""
-
-        def __init__(self, value: object | Reference) -> None:
-            """
-            :param value: The reference or value to convert.
-            """
-            super().__init__()
-            self.value = value
-
-        def resolve(self, logger: LoggerABC) -> int:
-            """Resolve the reference"""
-            logger.debug("Converting reference value to int")
-            value = int(self.resolve_other(self.value, logger))
-            return value
-
-    @plugin
-    def create_int_reference(value: object | Reference) -> Reference[int]:
-        return IntReference(value)
-
-    @reference("std::Environment")
-    class EnvironmentReference(Reference[str]):
-        """A reference to fetch environment variables"""
-
-        def __init__(self, name: str | Reference[str]) -> None:
-            """
-            :param name: The name of the environment variable.
-            """
-            super().__init__()
-            self.name = name
-
-        def resolve(self, logger: LoggerABC) -> str:
-            """Resolve the reference"""
-            env_var_name = self.resolve_other(self.name, logger)
-            logger.debug("Resolving environment variable %(name)s", name=env_var_name)
-            value = os.getenv(env_var_name)
-            if value is None:
-                raise LookupError(f"Environment variable {env_var_name} is not set")
-            return value
-
-        def __eq__(self, value: object) -> bool:
-            match value:
-                case EnvironmentReference():
-                    return self.name == value.name
-                case _:
-                    return False
-
-    @plugin
-    def create_environment_reference(name: str | Reference[str]) -> Reference[str]:
-        """Create an environment reference
-
-        :param name: The name of the variable to fetch from the environment
-        :return: A reference to what can be resolved to a string
+    def __init__(self, value: object | Reference) -> None:
         """
-        return EnvironmentReference(name=name)
+        :param value: The reference or value to convert.
+        """
+        super().__init__()
+        self.value = value
 
-    @reference("std::FormatReference")
-    class FormatReference(Reference[str]):
-        """A reference that formats a string with str.format, once its arguments are resolved"""
+    def resolve(self, logger: LoggerABC) -> int:
+        """Resolve the reference"""
+        logger.debug("Converting reference value to int")
+        value = int(self.resolve_other(self.value, logger))
+        return value
 
-        def __init__(
-            self,
-            template: str | Reference[str],
-            args: Sequence[object | Reference],
-            kwargs: Mapping[str, object | Reference],
-        ) -> None:
-            """
-            :param template: The template, in the syntax of str.format.
-            :param args: The positional arguments of the template.
-            :param kwargs: The keyword arguments of the template.
-            """
-            super().__init__()
-            self.template = template
-            self.args = args
-            self.kwargs = kwargs
 
-        def resolve(self, logger: LoggerABC) -> str:
-            """Resolve the reference"""
-            return self.resolve_other(self.template, logger).format(
-                *(self.resolve_other(arg, logger) for arg in self.args),
-                **{k: self.resolve_other(v, logger) for k, v in self.kwargs.items()},
-            )
+@plugin
+def create_int_reference(value: object | Reference) -> Reference[int]:
+    return IntReference(value)
 
-    @plugin
-    def create_format_reference(
+
+@reference("std::FloatReference")
+class FloatReference(Reference[float]):
+    """A reference that converts a reference value to a float"""
+
+    def __init__(self, value: object | Reference) -> None:
+        """
+        :param value: The reference or value to convert.
+        """
+        super().__init__()
+        self.value = value
+
+    def resolve(self, logger: LoggerABC) -> float:
+        """Resolve the reference"""
+        logger.debug("Converting reference value to float")
+        return float(self.resolve_other(self.value, logger))
+
+
+@plugin
+def create_float_reference(value: object | Reference) -> Reference[float]:
+    return FloatReference(value)
+
+
+@reference("std::BoolReference")
+class BoolReference(Reference[bool]):
+    """
+    A reference that converts a reference value to a bool: a bool, or the string "true" or
+    "false", in any case.
+    """
+
+    def __init__(self, value: object | Reference) -> None:
+        """
+        :param value: The reference or value to convert.
+        """
+        super().__init__()
+        self.value = value
+
+    def resolve(self, logger: LoggerABC) -> bool:
+        """Resolve the reference"""
+        logger.debug("Converting reference value to bool")
+        value = self.resolve_other(self.value, logger)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.lower() in ("true", "false"):
+            return value.lower() == "true"
+        raise ValueError(f"The value `{value}` can not be converted to a bool")
+
+
+@plugin
+def create_bool_reference(value: object | Reference) -> Reference[bool]:
+    return BoolReference(value)
+
+
+@reference("std::Environment")
+class EnvironmentReference(Reference[str]):
+    """A reference to fetch environment variables"""
+
+    def __init__(self, name: str | Reference[str]) -> None:
+        """
+        :param name: The name of the environment variable.
+        """
+        super().__init__()
+        self.name = name
+
+    def resolve(self, logger: LoggerABC) -> str:
+        """Resolve the reference"""
+        env_var_name = self.resolve_other(self.name, logger)
+        logger.debug("Resolving environment variable %(name)s", name=env_var_name)
+        value = os.getenv(env_var_name)
+        if value is None:
+            raise LookupError(f"Environment variable {env_var_name} is not set")
+        return value
+
+    def __eq__(self, value: object) -> bool:
+        match value:
+            case EnvironmentReference():
+                return self.name == value.name
+            case _:
+                return False
+
+
+@plugin
+def create_environment_reference(name: str | Reference[str]) -> Reference[str]:
+    """Create an environment reference
+
+    :param name: The name of the variable to fetch from the environment
+    :return: A reference to what can be resolved to a string
+    """
+    return EnvironmentReference(name=name)
+
+
+@reference("std::FormatReference")
+class FormatReference(Reference[str]):
+    """A reference that formats a string with str.format, once its arguments are resolved"""
+
+    def __init__(
+        self,
         template: str | Reference[str],
-        *args: object | Reference,
-        **kwargs: object | Reference,
-    ) -> Reference[str]:
+        args: Sequence[object | Reference],
+        kwargs: Mapping[str, object | Reference],
+    ) -> None:
         """
-        Create a reference that formats a string, as std::format does, but with arguments that
-        may be references: it is formatted when the reference is resolved.
-
-        :param template: The template, in the syntax of str.format. Write `{{` and `}}` for a
-            literal brace, in a raw string (`r"{{"`), as the model would interpolate them.
+        :param template: The template, in the syntax of str.format.
         :param args: The positional arguments of the template.
         :param kwargs: The keyword arguments of the template.
         """
-        return FormatReference(template, list(args), dict(kwargs))
+        super().__init__()
+        self.template = template
+        self.args = args
+        self.kwargs = kwargs
 
-    @reference("std::FactReference")
-    class FactReference(Reference[str]):
-        """
-        A reference to a fact of a resource
-        The difference with `getfact` is that we don't need a recompile
-            since the resolve is only done during the deploy of the resource
-        It only works with a remote orchestrator or if we set `mocked_facts`
-        """
-
-        def __init__(
-            self,
-            environment: str,
-            resource_id: str,
-            fact_name: str,
-            mocked_facts: dict | None,
-        ) -> None:
-            super().__init__()
-            self.environment = environment
-            self.resource_id = resource_id
-            self.fact_name = fact_name
-
-            self.mocked_facts = mocked_facts
-
-        def resolve(self, logger: LoggerABC) -> str:
-
-            logger.info(
-                "Resolving fact `%(fact_name)s` for resource `%(resource_id)s`",
-                fact_name=self.fact_name,
-                resource_id=self.resource_id,
-            )
-
-            # Special case for unit testing and mocking
-            if self.mocked_facts is not None:
-                if self.resource_id in self.mocked_facts:
-                    return self.mocked_facts[self.resource_id][self.fact_name]
-                else:
-                    raise LookupError(
-                        f"Didn't find fact `{self.fact_name}` for resource `{self.resource_id}`"
-                    )
-            # End special case
-
-            client = endpoints.SyncClient("agent")
-            result = client.get_facts(tid=self.environment, rid=self.resource_id)
-
-            for fact in result.get_result()["data"]:
-                if fact["name"] == self.fact_name:
-                    return fact["value"]
-
-            raise LookupError(
-                f"Didn't find fact `{self.fact_name}` for resource `{self.resource_id}`"
-            )
-
-        def __str__(self) -> str:
-            return f"FactReference[resource_id={self.resource_id},fact_name={self.fact_name}]"
-
-    @plugin
-    def create_fact_reference(
-        context: Context,
-        resource: typing.Annotated[proxy.DynamicProxy, ModelType["std::Resource"]],
-        fact_name: str,
-    ) -> FactReference:
-        """Create a fact reference
-        :param resource: The resource that contains the fact
-        :param fact_name: The name of the fact
-        :return: A reference to what can be resolved to a string
-
-        if context.refs exists it means that some facts might be mocked,
-        so we pass them to the FactReference
-        """
-        resource_id = inmanta.resources.to_id(resource)
-        if resource_id is None:
-            raise Exception("Facts can only be retreived from resources.")
-
-        mocked_facts = None
-
-        # Special case for unit testing and mocking
-        if (
-            hasattr(context.compiler, "refs")
-            and "facts" in context.compiler.refs
-            and len(context.compiler.refs["facts"]) > 0
-        ):
-            mocked_facts = {
-                str(rid): facts for rid, facts in context.compiler.refs["facts"].items()
-            }
-        # End special case
-
-        return FactReference(
-            environment=context.get_environment_id(),
-            resource_id=str(resource_id),
-            fact_name=fact_name,
-            mocked_facts=mocked_facts,
+    def resolve(self, logger: LoggerABC) -> str:
+        """Resolve the reference"""
+        return self.resolve_other(self.template, logger).format(
+            *(self.resolve_other(arg, logger) for arg in self.args),
+            **{k: self.resolve_other(v, logger) for k, v in self.kwargs.items()},
         )
 
-except ImportError:
-    # Reference are not yet supported by this core version
-    pass
+
+@plugin
+def create_format_reference(
+    template: str | Reference[str],
+    *args: object | Reference,
+    **kwargs: object | Reference,
+) -> Reference[str]:
+    """
+    Create a reference that formats a string, as std::format does, but with arguments that
+    may be references: it is formatted when the reference is resolved.
+
+    :param template: The template, in the syntax of str.format. Write `{{` and `}}` for a
+        literal brace, in a raw string (`r"{{"`), as the model would interpolate them.
+    :param args: The positional arguments of the template.
+    :param kwargs: The keyword arguments of the template.
+    """
+    return FormatReference(template, list(args), dict(kwargs))
+
+
+@reference("std::FactReference")
+class FactReference(Reference[str]):
+    """
+    A reference to a fact of a resource
+    The difference with `getfact` is that we don't need a recompile
+        since the resolve is only done during the deploy of the resource
+    It only works with a remote orchestrator or if we set `mocked_facts`
+    """
+
+    def __init__(
+        self,
+        environment: str,
+        resource_id: str,
+        fact_name: str,
+        mocked_facts: dict | None,
+    ) -> None:
+        super().__init__()
+        self.environment = environment
+        self.resource_id = resource_id
+        self.fact_name = fact_name
+
+        self.mocked_facts = mocked_facts
+
+    def resolve(self, logger: LoggerABC) -> str:
+
+        logger.info(
+            "Resolving fact `%(fact_name)s` for resource `%(resource_id)s`",
+            fact_name=self.fact_name,
+            resource_id=self.resource_id,
+        )
+
+        # Special case for unit testing and mocking
+        if self.mocked_facts is not None:
+            if self.resource_id in self.mocked_facts:
+                return self.mocked_facts[self.resource_id][self.fact_name]
+            else:
+                raise LookupError(
+                    f"Didn't find fact `{self.fact_name}` for resource `{self.resource_id}`"
+                )
+        # End special case
+
+        client = endpoints.SyncClient("agent")
+        result = client.get_facts(tid=self.environment, rid=self.resource_id)
+
+        for fact in result.get_result()["data"]:
+            if fact["name"] == self.fact_name:
+                return fact["value"]
+
+        raise LookupError(
+            f"Didn't find fact `{self.fact_name}` for resource `{self.resource_id}`"
+        )
+
+    def __str__(self) -> str:
+        return (
+            f"FactReference[resource_id={self.resource_id},fact_name={self.fact_name}]"
+        )
+
+
+@plugin
+def create_fact_reference(
+    context: Context,
+    resource: typing.Annotated[proxy.DynamicProxy, ModelType["std::Resource"]],
+    fact_name: str,
+) -> FactReference:
+    """Create a fact reference
+    :param resource: The resource that contains the fact
+    :param fact_name: The name of the fact
+    :return: A reference to what can be resolved to a string
+
+    if context.refs exists it means that some facts might be mocked,
+    so we pass them to the FactReference
+    """
+    resource_id = inmanta.resources.to_id(resource)
+    if resource_id is None:
+        raise Exception("Facts can only be retreived from resources.")
+
+    mocked_facts = None
+
+    # Special case for unit testing and mocking
+    if (
+        hasattr(context.compiler, "refs")
+        and "facts" in context.compiler.refs
+        and len(context.compiler.refs["facts"]) > 0
+    ):
+        mocked_facts = {
+            str(rid): facts for rid, facts in context.compiler.refs["facts"].items()
+        }
+    # End special case
+
+    return FactReference(
+        environment=context.get_environment_id(),
+        resource_id=str(resource_id),
+        fact_name=fact_name,
+        mocked_facts=mocked_facts,
+    )
