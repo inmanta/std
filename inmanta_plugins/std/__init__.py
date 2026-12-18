@@ -43,7 +43,12 @@ from jinja2.runtime import Undefined, missing
 # don't bind to `resources` because this package has a submodule named resources that will bind to `resources` when imported
 import inmanta.resources
 from inmanta.agent.handler import LoggerABC
-from inmanta.ast import NotFoundException, OptionalValueException, RuntimeException
+from inmanta.ast import (
+    NotFoundException,
+    OptionalValueException,
+    RuntimeException,
+    UnsetException,
+)
 from inmanta.config import Config
 from inmanta.execute import proxy
 from inmanta.execute.util import NoneValue, Unknown
@@ -156,8 +161,9 @@ class JinjaDynamicProxy[P: proxy.DynamicProxy](proxy.DynamicProxy):
         # context was introduced after references
         assert Reference is not MockReference  # type: ignore
         # core's DynamicProxy takes care of references on-proxy. But we have to guard top-level references here because
-        # they are never rejected at runtime on the plugin boundary (core's normal operating mode).
-        if isinstance(value, Reference):
+        # they are never rejected at runtime on the plugin boundary (core's normal operating mode).  They are allowed
+        # while std::jinja renders a template.
+        if isinstance(value, Reference) and not context.should_allow_references():
             raise PluginException(
                 f"Encountered reference in Jinja template for variable {context.path} (= `{value!r}`)"
             )
@@ -213,6 +219,11 @@ class JinjaDynamicProxy[P: proxy.DynamicProxy](proxy.DynamicProxy):
                     instance,
                     name,
                 )
+            except UnsetException as e:
+                # std::jinja collects all the unset values a template reads in one render
+                from inmanta_plugins.std import jinja_references
+
+                return jinja_references.collect_or_raise(e)
             return self.wrap(attr)
         else:
             # A native python object. Not supported by core's DynamicProxy
@@ -423,6 +434,9 @@ def jinja(
 
     The rendered template is shared with the agent via the file api, so a long template
     doesn't make the resources that use it big.
+
+    References are only allowed with inmanta-core 21.1 or later: with an older version, a
+    template rejects references as std::template does.
 
     :param path: The path to the template, as for std::template: `<module>/<path in its templates folder>`.
     :param **kwargs: The variables accessible to the template.
@@ -1478,6 +1492,54 @@ try:
     @plugin
     def create_int_reference(value: object | Reference) -> Reference[int]:
         return IntReference(value)
+
+    @reference("std::FloatReference")
+    class FloatReference(Reference[float]):
+        """A reference that converts a reference value to a float"""
+
+        def __init__(self, value: object | Reference) -> None:
+            """
+            :param value: The reference or value to convert.
+            """
+            super().__init__()
+            self.value = value
+
+        def resolve(self, logger: LoggerABC) -> float:
+            """Resolve the reference"""
+            logger.debug("Converting reference value to float")
+            return float(self.resolve_other(self.value, logger))
+
+    @plugin
+    def create_float_reference(value: object | Reference) -> Reference[float]:
+        return FloatReference(value)
+
+    @reference("std::BoolReference")
+    class BoolReference(Reference[bool]):
+        """
+        A reference that converts a reference value to a bool: a bool, or the string "true" or
+        "false", in any case.
+        """
+
+        def __init__(self, value: object | Reference) -> None:
+            """
+            :param value: The reference or value to convert.
+            """
+            super().__init__()
+            self.value = value
+
+        def resolve(self, logger: LoggerABC) -> bool:
+            """Resolve the reference"""
+            logger.debug("Converting reference value to bool")
+            value = self.resolve_other(self.value, logger)
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str) and value.lower() in ("true", "false"):
+                return value.lower() == "true"
+            raise ValueError(f"The value `{value}` can not be converted to a bool")
+
+    @plugin
+    def create_bool_reference(value: object | Reference) -> Reference[bool]:
+        return BoolReference(value)
 
     @reference("std::Environment")
     class EnvironmentReference(Reference[str]):

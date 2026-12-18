@@ -25,6 +25,7 @@ from pytest_inmanta.plugin import Project
 import inmanta.ast
 from inmanta.agent.handler import PythonLogger
 from inmanta.plugins import allow_reference_values
+from inmanta_plugins.std.jinja_references import TEMPLATE_MODE_SUPPORTED
 
 LOGGER = logging.getLogger(__name__)
 
@@ -118,6 +119,10 @@ def test_serialization(project: Project) -> None:
     assert tmpl_a == tmpl_aa
 
 
+@pytest.mark.skipif(
+    not TEMPLATE_MODE_SUPPORTED,
+    reason="This inmanta-core version can't allow references during a render",
+)
 def test_basics(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
     from inmanta_plugins.std import EnvironmentReference
     from inmanta_plugins.std.jinja_references import JinjaReference, TextReference
@@ -173,6 +178,66 @@ def test_basics(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setenv("TEST", "b")
     assert ref.resolve(PythonLogger(LOGGER)) == "ENV=b\nENV2={{ raw value }}\nENV3=b"
+
+
+@pytest.mark.skipif(
+    not TEMPLATE_MODE_SUPPORTED,
+    reason="This inmanta-core version can't allow references during a render",
+)
+def test_reference_in_attribute(
+    project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A template can read a reference from the attribute of an entity, and pass it to a filter
+    that declares references.  A filter that reads the attribute itself still rejects it.
+    """
+    project.create_module(
+        "jinja_attribute_test",
+        initcf="",
+        initpy="""
+from inmanta.plugins import plugin
+
+
+@plugin
+def value(resource: "std::Entity") -> "string":
+    return resource.value
+""",
+    )
+    project.add_mock_file(
+        "templates",
+        "attribute.j2",
+        "{{ secret.value }}/{{ secret.value | std.is_unknown }}",
+    )
+    project.add_mock_file(
+        "templates", "filter.j2", "{{ secret | jinja_attribute_test.value }}"
+    )
+
+    model = """
+        import unittest
+        import jinja_attribute_test
+        import std::testing
+
+        secret = std::testing::NullResource(
+            name="secret", value=std::create_environment_reference("TEST")
+        )
+        std::testing::NullResource(
+            name="a", value=std::jinja("unittest/{template}", secret=secret)
+        )
+    """
+    project.compile(model.format(template="attribute.j2"), no_dedent=False)
+    [instance] = [
+        i for i in project.get_instances("std::testing::NullResource") if i.name == "a"
+    ]
+    monkeypatch.setenv("TEST", "b")
+    resolved = allow_reference_values(instance).value.resolve(PythonLogger(LOGGER))
+    assert resolved == "b/False"
+
+    with pytest.raises(inmanta.ast.RuntimeException) as exc_info:
+        project.compile(model.format(template="filter.j2"), no_dedent=False)
+    cause: BaseException | None = exc_info.value
+    while cause is not None and not isinstance(cause, inmanta.ast.UnexpectedReference):
+        cause = cause.__cause__
+    assert cause is not None, exc_info.value
 
 
 def test_template_cache(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
