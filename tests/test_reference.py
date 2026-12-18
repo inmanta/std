@@ -156,6 +156,26 @@ def test_bool_reference_invalid(
         ref.resolve(PythonLogger(logging.getLogger(__name__)))
 
 
+def test_format_reference(project: Project, monkeypatch) -> None:
+
+    project.compile("""
+            import std
+            import std::testing
+
+            value = std::create_format_reference(
+                r"{{{0}}}:{user}@{host}",
+                1,
+                user=std::create_environment_reference("ENV_USER"),
+                host="example.com",
+            )
+            std::testing::NullResource(agentname="test", name="abc", value=value)
+        """)
+    monkeypatch.setenv("ENV_USER", "admin")
+
+    result = project.deploy_resource_v2("std::testing::NullResource", name="abc")
+    assert result.assert_has_logline(re.escape("Observed value: {1}:admin@example.com"))
+
+
 def test_fact_references(project: Project) -> None:
 
     model = """
