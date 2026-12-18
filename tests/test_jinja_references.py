@@ -29,18 +29,6 @@ from inmanta_plugins.std.jinja_references import TEMPLATE_MODE_SUPPORTED
 
 LOGGER = logging.getLogger(__name__)
 
-# A long-ish text, standing in for a document a resource would carry
-TEXT = "\n".join(f"line {i}" for i in range(100))
-
-MODEL = """
-import std::testing
-
-std::testing::NullResource(
-    name="text",
-    value={value},
-)
-"""
-
 # The three attributes are only assigned in the implementation, so they are all unset
 # when the jinja plugin is first evaluated.
 CONFIG_MODEL = """
@@ -65,19 +53,6 @@ config = Config()
 rendered = std::jinja("unittest/{template}", config=config)
 {assertion}
 """
-
-
-def text_reference(resource: object) -> dict[str, object]:
-    """
-    Get the single serialized text reference of the given exported resource.
-    """
-    references: list[dict[str, object]] = resource.references  # type: ignore[attr-defined]
-    [reference] = [
-        reference
-        for reference in references
-        if reference["type"] == "std::TextReference"
-    ]
-    return reference
 
 
 @pytest.fixture
@@ -125,7 +100,7 @@ def test_serialization(project: Project) -> None:
 )
 def test_basics(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
     from inmanta_plugins.std import EnvironmentReference
-    from inmanta_plugins.std.jinja_references import JinjaReference, TextReference
+    from inmanta_plugins.std.jinja_references import JinjaReference
 
     project.add_mock_file(
         "templates",
@@ -164,10 +139,7 @@ def test_basics(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
         project.get_instances("std::testing::NullResource")[0]
     ).value
     assert isinstance(ref, JinjaReference)
-    # The rendered template is shared via the file api, so it is not part of the
-    # body of the resource using this reference.
-    assert isinstance(ref.template, TextReference)
-    assert ref.template.text == (
+    assert ref.template == (
         '{% raw %}ENV={% endraw %}{{ references["3ad25aea-bd44-30d8-8da3-f4c5e58e3d1e"] }}{% raw %}'
         "\nENV2={{ raw value }}"
         '\nENV3={% endraw %}{{ references["3ad25aea-bd44-30d8-8da3-f4c5e58e3d1e"] }}{% raw %}{% endraw %}'
@@ -465,87 +437,3 @@ def concat(config: "std::Entity") -> "string":
 
     # Only the results built from set values were kept.
     assert jinja_collect_unset_test.KEPT == ["AAA/BBB", "AAA/BBB"]
-
-
-def test_text_is_not_in_the_resource_body(project: Project) -> None:
-    """
-    The text of a text reference is replaced by its hash when the reference is
-    serialized: the resource body carries the hash, never the text itself.
-    """
-    project.compile(MODEL.format(value=f"std::create_text_reference({TEXT!r})"))
-
-    resource = project.get_resource("std::testing::NullResource", name="text")
-    assert resource is not None
-
-    arguments = {
-        argument["name"]: argument["value"]
-        for argument in text_reference(resource)["args"]  # type: ignore[attr-defined]
-    }
-    assert set(arguments) == {"hash"}
-    assert TEXT not in str(resource.value)  # type: ignore[attr-defined]
-
-    # The text was registered for upload, keyed by its hash
-    assert project._exporter is not None
-    assert project._exporter._file_store[arguments["hash"]] == TEXT.encode()
-
-
-def test_resolve_from_snapshot(project: Project) -> None:
-    """
-    A serialized text reference resolves to the text that was snapshotted when
-    it was serialized, without reaching the server: this test has no server
-    fixture, any api call would fail.
-    """
-    project.compile(MODEL.format(value=f"std::create_text_reference({TEXT!r})"))
-
-    reference = allow_reference_values(
-        project.get_instances("std::testing::NullResource")[0]
-    ).value
-    assert reference.resolve(PythonLogger(LOGGER)) == TEXT
-
-
-def test_reference_input_is_passed_through(project: Project) -> None:
-    """
-    A value that is already a reference is not wrapped: its content is resolved
-    on the agent side, so it is not part of the resource body either, and
-    wrapping it would force it to be resolved during the export.
-    """
-    from inmanta_plugins.std import EnvironmentReference
-
-    project.compile(
-        MODEL.format(
-            value='std::create_text_reference(std::create_environment_reference("TEST"))'
-        )
-    )
-
-    reference = allow_reference_values(
-        project.get_instances("std::testing::NullResource")[0]
-    ).value
-    assert isinstance(reference, EnvironmentReference)
-
-
-def test_serialized_value_is_content_based(project: Project) -> None:
-    """
-    Two references towards the same text serialize to the same value, so a text
-    shared by many resources is only uploaded once.
-    """
-    from inmanta_plugins.std.jinja_references import TextReference
-
-    text_a = TextReference(TEXT, None)
-    text_b = TextReference(TEXT, None)
-    assert text_a == text_b
-    assert text_a.serialize() == text_b.serialize()
-    assert text_a.serialize().id == text_b.serialize().id
-
-
-def test_state_reset_between_compiles(project: Project) -> None:
-    """
-    The snapshots collected during a compile are dropped before the next one, so
-    two compiles in the same process don't leak state into each other.
-    """
-    import inmanta_plugins.std.upload as upload
-
-    project.compile(MODEL.format(value='std::create_text_reference("first")'))
-    assert list(upload._snapshots.values()) == [b"first"]
-
-    project.compile(MODEL.format(value='std::create_text_reference("second")'))
-    assert list(upload._snapshots.values()) == [b"second"]

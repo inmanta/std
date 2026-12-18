@@ -504,21 +504,3 @@ ResourceSet.resources [0:] -- std::Resource
 index ResourceSet(name)
 
 implement ResourceSet using std::none
-
-entity FileUploadTrigger:
-    """
-    Internal entity, it is not meant to be used and shouldn't be relied upon.
-    Its unique instance, created at the root of this module, triggers the
-    upload of the texts registered by text references during the export.
-    The matching resource is never sent to the orchestrator.
-
-    :attr name: Dummy attribute identifying the unique instance of this entity.
-    """
-    string name = "std"
-end
-
-index FileUploadTrigger(name)
-
-implement FileUploadTrigger using std::none
-
-FileUploadTrigger()
