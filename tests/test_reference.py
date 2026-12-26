@@ -28,13 +28,6 @@ from pytest_inmanta.plugin import Project
 from inmanta import ast, const
 from inmanta.agent.handler import PythonLogger
 
-try:
-    from inmanta.references import Reference, reference  # noqa: F401
-except ImportError:
-    pytestmark = pytest.skip(
-        "Reference are not yet supported by this core version", allow_module_level=True
-    )
-
 
 # modified from inmanta-core/tests/test_references.py
 @contextlib.contextmanager
@@ -115,6 +108,65 @@ def test_int_reference(project: Project, monkeypatch) -> None:
 
     result = project.deploy_resource_v2("std::testing::NullResource", name="abc")
     assert result.assert_has_logline("Observed int value: 42")
+
+
+@pytest.mark.parametrize(
+    "reference_type, value, expected",
+    [
+        ("FloatReference", "1.5", 1.5),
+        ("FloatReference", "2", 2.0),
+        ("BoolReference", "True", True),
+        ("BoolReference", "false", False),
+    ],
+)
+def test_float_and_bool_references(
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+    reference_type: str,
+    value: str,
+    expected: object,
+) -> None:
+    import inmanta_plugins.std
+
+    monkeypatch.setenv("ENV_VALUE", value)
+    ref = getattr(inmanta_plugins.std, reference_type)(
+        inmanta_plugins.std.EnvironmentReference("ENV_VALUE")
+    )
+    resolved = ref.resolve(PythonLogger(logging.getLogger(__name__)))
+    assert resolved == expected and type(resolved) is type(expected)
+
+
+def test_bool_reference_invalid(
+    project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inmanta_plugins.std import BoolReference, EnvironmentReference
+
+    monkeypatch.setenv("ENV_VALUE", "yes")
+    ref = BoolReference(EnvironmentReference("ENV_VALUE"))
+    with pytest.raises(
+        ValueError, match="The value `yes` can not be converted to a bool"
+    ):
+        ref.resolve(PythonLogger(logging.getLogger(__name__)))
+
+
+def test_format_reference(project: Project, monkeypatch) -> None:
+
+    project.compile("""
+            import std
+            import std::testing
+
+            value = std::create_format_reference(
+                r"{{{0}}}:{user}@{host}",
+                1,
+                user=std::create_environment_reference("ENV_USER"),
+                host="example.com",
+            )
+            std::testing::NullResource(agentname="test", name="abc", value=value)
+        """)
+    monkeypatch.setenv("ENV_USER", "admin")
+
+    result = project.deploy_resource_v2("std::testing::NullResource", name="abc")
+    assert result.assert_has_logline(re.escape("Observed value: {1}:admin@example.com"))
 
 
 def test_fact_references(project: Project) -> None:
