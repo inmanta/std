@@ -1,0 +1,388 @@
+"""
+Copyright 2026 Inmanta
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Contact: code@inmanta.com
+
+Render jinja templates whose output contains references.  A reference that ends up in the output
+is not resolved during the compile: the render returns a std::FormatReference instead, which
+inserts the values of the references on the agent.
+
+References are only allowed in a template with inmanta-core 21.1 or later (`ProxyMode.TEMPLATE`).
+With an older inmanta-core, a template rejects references as std::template does.
+"""
+
+import contextlib
+import contextvars
+import logging
+import re
+import typing
+import uuid
+from collections.abc import Iterator, Mapping
+
+import jinja2
+
+import inmanta.ast
+from inmanta.agent.handler import PythonLogger
+from inmanta.execute import proxy
+from inmanta.execute.runtime import ResultVariable
+from inmanta.plugins import CheckedArgs, Context, Plugin, PluginException
+from inmanta.references import Reference, RefValue
+from inmanta_plugins.std import FormatReference, JinjaDynamicProxy
+
+LOGGER = logging.getLogger(__name__)
+
+# shortcut: inmanta-core < 21.1 can't allow references during a render, drop this check once std requires 21.1
+TEMPLATE_MODE_SUPPORTED: bool = hasattr(getattr(proxy, "ProxyMode", None), "TEMPLATE")
+
+JINJA_DEFERRED_CONTEXT: contextvars.ContextVar[dict[str, Reference]] = (
+    contextvars.ContextVar("JINJA_DEFERRED_CONTEXT")
+)
+JINJA_FILE: contextvars.ContextVar[str] = contextvars.ContextVar("JINJA_FILE")
+# Random for each render, so that neither the template nor the values it prints can contain it
+JINJA_MARKER: contextvars.ContextVar[str] = contextvars.ContextVar("JINJA_MARKER")
+JINJA_ENV: jinja2.Environment | None = None
+# Compiled templates of JINJA_ENV, by template path
+JINJA_TEMPLATE_CACHE: dict[str, jinja2.Template] = {}
+
+# --- One-pass dependency discovery -------------------------------------------
+#
+# Rendering a template reads many model values.  When the first one that is not
+# yet frozen raises UnsetException, the whole render aborts and the compiler
+# reschedules and fully re-runs the template.  A template that reads K still-unset
+# values is therefore rendered up to K+1 times.
+#
+# Instead we render once in "discovery" mode: each unset value encountered is
+# collected and replaced by a chaining-undefined so the render keeps going and
+# reaches the other (independent) unset values.  If anything was collected, the
+# render output is discarded and a single MultiUnsetException is raised for the
+# whole batch, so the compiler waits for all of them at once and re-invokes us.
+# Only a pass that observes zero misses used real values throughout, so only its
+# output is ever returned.
+JINJA_UNSET_COLLECTOR: contextvars.ContextVar[set[ResultVariable[object]] | None] = (
+    contextvars.ContextVar("std_jinja_unset_collector", default=None)
+)
+# Set while a plugin called from a template runs. Such a plugin runs without a collector, so
+# it stops at the first value it reads before it is set, unless it uses collect_unset_values.
+JINJA_IN_FILTER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "std_jinja_in_filter", default=False
+)
+
+
+def inmanta_reset_state() -> None:
+    """
+    Reset the cached jinja environment between compiles.  The environment closes
+    over Plugin instances from the compile in which it was built; reusing it
+    across compiles leads to stale Plugin references whose resolved return type
+    no longer matches the current compile's entity definitions.  The compiled
+    template cache is bound to that environment, so it is cleared as well.
+    """
+    global JINJA_ENV
+    JINJA_ENV = None
+    JINJA_TEMPLATE_CACHE.clear()
+
+
+@contextlib.contextmanager
+def jinja_deferred_context(file: str) -> Iterator[dict[str, Reference]]:
+    """
+    Collect the references registered while rendering the given template file.
+    """
+    context: dict[str, Reference] = {}
+    context_token = JINJA_DEFERRED_CONTEXT.set(context)
+    file_token = JINJA_FILE.set(file)
+    marker_token = JINJA_MARKER.set(uuid.uuid4().hex)
+    try:
+        yield context
+    finally:
+        # Always restore the context vars, even when the template rendering
+        # raises (e.g. when the compiler reschedules the plugin call because
+        # of an unset value), so that they don't leak into later renders.
+        JINJA_MARKER.reset(marker_token)
+        JINJA_FILE.reset(file_token)
+        JINJA_DEFERRED_CONTEXT.reset(context_token)
+
+
+@typing.overload
+def register_reference[T: RefValue](
+    value: T | Reference[T], *, resolve: typing.Literal[True]
+) -> T | str:
+    pass
+
+
+@typing.overload
+def register_reference[T: RefValue](
+    value: Reference[T], *, resolve: typing.Literal[False] = False
+) -> str:
+    pass
+
+
+@typing.overload
+def register_reference[T: RefValue](
+    value: T, *, resolve: typing.Literal[False] = False
+) -> T:
+    pass
+
+
+def register_reference[T: RefValue](
+    value: T | Reference[T], *, resolve: bool = False
+) -> T | str:
+    """
+    Jinja filter, available in the templates rendered by `render`, to insert a value that may be
+    a reference in the output of the template.
+
+    :param value: The value that may or may not be a reference.  If it is a reference, it
+        is registered into the current context, otherwise it is returned directly.
+    :param resolve: Whether we should try to resolve the reference directly, and return its
+        value if the resolving succeeds.  If the resolving fails, return the reference.
+    """
+    if not isinstance(value, Reference):
+        # Passthrough
+        return value
+
+    if resolve:
+        with contextlib.suppress(Exception):
+            # Try to resolve the reference now
+            return value.resolve(PythonLogger(LOGGER))
+
+    context = JINJA_DEFERRED_CONTEXT.get()
+    ref_id, _ = value.serialize_arguments()
+    context[str(ref_id)] = value
+
+    # Replaced by a field of the format string once the render is done, see `render`
+    return f"\x00{JINJA_MARKER.get()}:{ref_id}\x00"
+
+
+def collect_or_raise(exc: inmanta.ast.UnsetException) -> object:
+    """
+    During a discovery render, record the unset value and return a
+    chaining-undefined so rendering can continue.  Outside a discovery render
+    (no active collector) propagate the exception, preserving the original
+    per-miss rescheduling behaviour.
+    """
+    collector = JINJA_UNSET_COLLECTOR.get()
+    variable = exc.get_result_variable()
+    if collector is None or variable is None:
+        raise exc
+    # core types the variable of an UnsetException as an Instance, it is a ResultVariable
+    collector.add(variable)  # type: ignore[arg-type]
+    return jinja2.ChainableUndefined(hint=exc.msg)
+
+
+@contextlib.contextmanager
+def collect_unset_values(description: str) -> Iterator[None]:
+    """
+    Let a plugin called from a jinja template read all the values the block needs that are not
+    set yet, and raise one MultiUnsetException for them, instead of stopping at the first one.
+    The block reads those values as undefined, so it must not keep a result or have an effect
+    based on them. No effect outside a jinja render.
+
+    :param description: What the block computes, used in the message of the exception.
+    """
+    if not JINJA_IN_FILTER.get():
+        yield
+        return
+    unset: set[ResultVariable[object]] = set()
+    token = JINJA_UNSET_COLLECTOR.set(unset)
+    try:
+        yield
+    except Exception:
+        # An undefined value can make the block fail: wait for the values it read instead.
+        if not unset:
+            raise
+    finally:
+        JINJA_UNSET_COLLECTOR.reset(token)
+    if unset:
+        raise inmanta.ast.MultiUnsetException(
+            f"{description} read values that are not set yet", list(unset)
+        )
+
+
+def in_proxy_mode(mode: str) -> contextlib.AbstractContextManager[None]:
+    """
+    Proxy the values in the inmanta-core ProxyMode with the given name, if inmanta-core can allow
+    references during a render.
+    """
+    if not TEMPLATE_MODE_SUPPORTED:
+        return contextlib.nullcontext()
+    return proxy.proxy_mode(proxy.ProxyMode[mode])
+
+
+def get_jinja_env(ctx: Context) -> jinja2.Environment:
+    """
+    Get the jinja environment to render templates with `render`.  It loads the templates
+    like std::template does, registers all the plugins as filters, and the register_reference
+    filter.  Every reference the template prints is registered.
+    """
+    global JINJA_ENV
+    if JINJA_ENV is not None:
+        return JINJA_ENV
+
+    from inmanta_plugins.std import _get_template_loader
+
+    env = jinja2.Environment(
+        loader=_get_template_loader(),
+        undefined=jinja2.StrictUndefined,
+        finalize=register_reference,
+    )
+
+    def curywrapper(func: Plugin) -> typing.Callable:
+        def safewrapper(*args: object, **kwargs: object) -> object:
+            collector = JINJA_UNSET_COLLECTOR.get()
+            if collector and any(
+                isinstance(arg, jinja2.Undefined) for arg in (*args, *kwargs.values())
+            ):
+                # An argument is not set yet: this render is discarded, don't run the plugin on it.
+                return jinja2.ChainableUndefined(
+                    hint=f"{func.get_full_name()} got an argument that is not set yet"
+                )
+
+            # Make sure that a plugin with a Context argument can be called
+            # inside a template
+            if func._context != -1:
+                new_args = list(args)
+                new_args.insert(func._context, ctx)
+                args = tuple(new_args)
+
+            # Execute the plugin without a collector, so it stops at the first value it reads
+            # before it is set, as it does when called from the model.
+            collector_token = JINJA_UNSET_COLLECTOR.set(None)
+            filter_token = JINJA_IN_FILTER.set(collector is not None)
+            try:
+                # The plugin may not expect references where it didn't declare them
+                with in_proxy_mode("PLUGIN"):
+                    value = func.call_in_context(
+                        processed_args=CheckedArgs(
+                            args=list(args),
+                            kwargs=kwargs,
+                            unknowns=False,
+                        ),
+                        resolver=ctx.resolver,
+                        queue=ctx.queue,
+                        location=inmanta.ast.Range(JINJA_FILE.get(), 0, 0, 0, 0),
+                    )
+            except inmanta.ast.UnsetException as e:
+                if collector is None or e.get_result_variable() is None:
+                    raise
+                collector.add(e.get_result_variable())  # type: ignore[arg-type]
+                return jinja2.ChainableUndefined(hint=e.msg)
+            except inmanta.ast.MultiUnsetException as e:
+                if collector is None:
+                    raise
+                collector.update(e.result_variables)
+                return jinja2.ChainableUndefined(hint=e.msg)
+            finally:
+                JINJA_IN_FILTER.reset(filter_token)
+                JINJA_UNSET_COLLECTOR.reset(collector_token)
+
+            # If we get a dynamic proxy, make sure to wrap it in case it
+            # contains unset attributes.
+            return JinjaDynamicProxy.return_value(value)
+
+        return safewrapper
+
+    for name, cls in ctx.get_compiler().get_plugins().items():
+        env.filters[name.replace("::", ".")] = curywrapper(cls)
+    env.filters["register_reference"] = register_reference
+
+    JINJA_ENV = env
+    return env
+
+
+def render(
+    ctx: Context,
+    template: jinja2.Template,
+    variables: Mapping[str, object],
+    *,
+    file: str,
+) -> str | FormatReference:
+    """
+    Render a template of the environment returned by `get_jinja_env`.  If a reference
+    ends up in the output, return a reference that inserts its value on the agent,
+    where the reference can be resolved.
+
+    :param template: The template to render.
+    :param variables: The variables accessible to the template.  They may be references.
+    :param file: The path of the template, to report errors.
+    """
+    # Wrap the variables so that optional inmanta relations behave as Jinja Undefined
+    # rather than raising OptionalValueException at attribute access time.
+    wrapped_variables = {
+        key: (
+            JinjaDynamicProxy.return_value(value)
+            if not isinstance(value, Reference)
+            else value
+        )
+        for key, value in variables.items()
+    }
+
+    # Render once in discovery mode: collect every unset model value instead of
+    # aborting at the first one (see collect_or_raise).  If any were missing,
+    # wait for the whole batch at once rather than rescheduling per miss.
+    collector: set[ResultVariable[object]] = set()
+    token = JINJA_UNSET_COLLECTOR.set(collector)
+    try:
+        with in_proxy_mode("TEMPLATE"):
+            with jinja_deferred_context(file) as context:
+                rendered = template.render(wrapped_variables)
+                marker = JINJA_MARKER.get()
+    except (inmanta.ast.UnsetException, inmanta.ast.MultiUnsetException):
+        # Raised by a nested template/plugin: propagate unchanged.
+        raise
+    except Exception as e:
+        # A collected unset value can cascade into a downstream error during the
+        # discovery render (e.g. a chaining-undefined reaching a filter).  If we
+        # collected any misses, that error is presumed to be a consequence of
+        # them: wait for the batch and retry.  A genuine error surfaces
+        # unchanged on the final pass, where nothing is collected.
+        if collector:
+            raise inmanta.ast.MultiUnsetException(
+                f"Template {file} accessed values that were not set yet",
+                list(collector),
+            ) from None
+        if isinstance(e, jinja2.exceptions.UndefinedError):
+            raise inmanta.ast.NotFoundException(ctx.owner, "", e.message)
+        raise
+    finally:
+        JINJA_UNSET_COLLECTOR.reset(token)
+
+    if collector:
+        raise inmanta.ast.MultiUnsetException(
+            f"Template {file} accessed values that were not set yet",
+            list(collector),
+        )
+
+    if not context:
+        # No reference to resolve later on
+        return rendered
+
+    # [text, reference id, text, reference id, ..., text]
+    parts = re.split(f"\x00{marker}:([0-9a-f-]+)\x00", rendered)
+    # A marker left in the text was changed, e.g. by the upper filter
+    if any(marker in part.lower() for part in parts[::2]):
+        raise PluginException(
+            f"Template {file} changed a printed reference before it reached the output,"
+            " e.g. by passing the output of a macro or a set block to a filter"
+        )
+    return FormatReference(
+        template="".join(
+            (
+                part.replace("{", "{{").replace("}", "}}")
+                if i % 2 == 0
+                else "{" + part + "}"
+            )
+            for i, part in enumerate(parts)
+        ),
+        args=[],
+        kwargs=context,
+    )
