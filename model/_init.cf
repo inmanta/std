@@ -172,7 +172,7 @@ entity Resource:
             inmanta-core<18 (inmanta-service-orchestrator<9).
     """
     bool send_event=true
-    bool receive_events=true  # defaults to true for backwards compatibility, to be changed in iso9
+    bool receive_events=true  # defaults to true for backwards compatibility, to be changed in iso10
     bool report_only=false
 end
 
