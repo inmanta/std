@@ -2,6 +2,7 @@
 
 ## v10.0.1 - ?
 
+- Fixed `std::template`: the Jinja `is defined` test now returns `false` for plain attributes that are `null`, consistent with the compiler's `is defined`.
 
 ## v10.0.0 - 2026-12-28
 

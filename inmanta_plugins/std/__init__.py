@@ -324,6 +324,9 @@ def _get_template_engine(ctx: Context) -> Environment:
     # init the environment
     env = Environment(loader=PrefixLoader(loader_map), undefined=jinja2.StrictUndefined)
     env.context_class = ResolverContext
+    # Treat null values as undefined in the `defined`/`undefined` tests, matching the compiler's `is defined` semantics.
+    env.tests["defined"] = _jinja_test_defined
+    env.tests["undefined"] = _jinja_test_undefined
 
     # register all plugins as filters
     for name, cls in ctx.get_compiler().get_plugins().items():
@@ -342,6 +345,21 @@ def _get_template_engine(ctx: Context) -> Environment:
 
     engine_cache = env
     return env
+
+
+def _jinja_test_defined(value: object) -> bool:
+    """
+    Replacement for jinja's built-in `defined` test. Inmanta's null values are converted to Python's `None` in the
+    Jinja domain, so they are considered undefined here as well, consistent with the compiler's `is defined`.
+    """
+    return value is not None and not isinstance(value, Undefined)
+
+
+def _jinja_test_undefined(value: object) -> bool:
+    """
+    Replacement for jinja's built-in `undefined` test, consistent with `_jinja_test_defined`.
+    """
+    return not _jinja_test_defined(value)
 
 
 def _raise_if_contains_undefined(args: Tuple[object, ...]) -> None:

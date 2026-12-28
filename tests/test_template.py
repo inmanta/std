@@ -67,6 +67,52 @@ Test1(name="t3",other=Test1(name="t31",other=Test1(name="t32")))
     assert "t2 is not defined" in project.get_stdout()
 
 
+def test_is_defined_null_attribute(project):
+    """
+    Test that `is defined` returns False for plain attributes that are null, like the compiler's `is defined` does.
+    """
+    project.add_mock_file(
+        "templates",
+        "testtemplate.tmpl",
+        "{{name}} : {% if opt is defined %}defined:{{ opt }}{% else %}not defined{% endif %}"
+        " | {% if opt is undefined %}undefined{% else %}not undefined{% endif %}"
+        " | other: {% if other is defined and other.opt is defined %}defined:{{ other.opt }}"
+        "{% else %}not defined{% endif %}",
+    )
+
+    project.compile("""
+import std
+import unittest
+
+entity Test1:
+    string name
+    string? opt
+end
+
+Test1.other [0:1] -- Test1.prev [0:1]
+
+implementation tt for Test1:
+    content = std::template("unittest/testtemplate.tmpl")
+    std::print(content)
+end
+
+implement Test1 using tt
+
+Test1(name="t1", opt=null)
+Test1(name="t2", opt="hello")
+Test1(name="t3", opt=null, other=Test1(name="t31", opt=null))
+Test1(name="t4", opt=null, other=Test1(name="t41", opt="world"))
+    """)
+
+    assert "t1 : not defined | undefined | other: not defined" in project.get_stdout()
+    assert (
+        "t2 : defined:hello | not undefined | other: not defined"
+        in project.get_stdout()
+    )
+    assert "t3 : not defined | undefined | other: not defined" in project.get_stdout()
+    assert "t4 : not defined | undefined | other: defined:world" in project.get_stdout()
+
+
 def test_template(project: pytest_inmanta.plugin.Project) -> None:
     """
     Test the evaluation of a template
