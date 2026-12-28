@@ -1,6 +1,6 @@
 # Changelog
 
-## v10.0.0 - ?
+## v10.0.0 - 2026-12-28
 
 - Changed the default of `Resource.receive_events` to `false`.
 
